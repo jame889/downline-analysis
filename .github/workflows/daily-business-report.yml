@@ -1,6 +1,14 @@
 name: Daily Business Report Sync
 
 on:
+  schedule:
+    # UTC. Staggered starts share one concurrency group.
+    - cron: '43 19 * * *'
+    - cron: '47 20 * * *'
+    - cron: '51 21 * * *'
+    - cron: '53 22 * * *'
+    - cron: '13 23 * * *'
+    - cron: '43 23 * * *'
   workflow_dispatch:
     inputs:
       phase:
@@ -27,6 +35,109 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  cloud:
+    if: github.event_name == 'schedule' || inputs.phase == 'check'
+    runs-on: ubuntu-latest
+    timeout-minutes: 205
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Prepare report reader and verify column mapping
+        run: |
+          python -m pip install --quiet openpyxl requests
+          python -m unittest discover -s scripts -p 'test_business_report_columns.py'
+      - name: Run Bangkok morning schedule
+        shell: python
+        env:
+          MODE: ${{ github.event_name == 'schedule' && 'live' || 'check' }}
+          FIRST_THAILAND_USER: ${{ secrets.FIRST_THAILAND_USER }}
+          FIRST_THAILAND_PASSWORD: ${{ secrets.FIRST_THAILAND_PASSWORD }}
+          BUSINESS_REPORT_SYNC_SECRET: ${{ secrets.BUSINESS_REPORT_SYNC_SECRET }}
+          BUSINESS_REPORT_SYNC_URL: https://downline-analyzer.vercel.app/api/admin/business-report-sync
+        run: |
+          import os, time, datetime as dt, json, subprocess, sys, tempfile
+          from urllib.request import Request, urlopen
+
+          tz = dt.timezone(dt.timedelta(hours=7))
+          base = 'https://downline-analyzer.vercel.app/api/admin/'
+          def clock():
+              return dt.datetime.now(tz)
+          def until(target):
+              remaining = (target - clock()).total_seconds()
+              if remaining > 0:
+                  print('Waiting for', target.isoformat(), flush=True)
+                  time.sleep(remaining)
+          def api(path, payload=None):
+              data = None if payload is None else json.dumps(payload).encode()
+              req = Request(base+path, data=data, headers={
+                  'Authorization':'Bearer '+os.environ['BUSINESS_REPORT_SYNC_SECRET'],
+                  'Content-Type':'application/json'})
+              with urlopen(req,timeout=85) as response:
+                  return json.load(response)
+          def fresh(target):
+              for attempt in range(3):
+                  try:
+                      status = api('business-report-sync').get('status') or {}
+                      break
+                  except Exception:
+                      if attempt == 2: raise
+                      time.sleep(10)
+              return (status.get('ok') and status.get('supabaseSynced')
+                      and status.get('month') == target.strftime('%Y-%m')
+                      and dt.datetime.fromisoformat(status['syncedAt']) >= target)
+          def sync(target):
+              if fresh(target):
+                  print('Already synced')
+                  return
+              with tempfile.TemporaryDirectory() as dest:
+                  subprocess.run([sys.executable,'scripts/sync_business_report.py','--include-previous','--output-dir',dest],
+                                 check=True, timeout=520, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+              if not fresh(target):
+                  raise RuntimeError('Sync not confirmed')
+          def send(phase):
+              result = api('telegram-broadcast',{'type':'report','phase':phase})
+              print(phase, {k:result.get(k) for k in ('sent','failed','uncertain','total')})
+              return result.get('ok') is True
+          def run(now, wait, refresh, deliver, get_time):
+              def at(h,m):
+                  return now.replace(hour=h,minute=m,second=0,microsecond=0)
+              if not at(4,15) <= now < at(7,6):
+                  return 'outside'
+              wait(at(6,30))
+              refresh(at(6,30))
+              ok = True
+              if get_time() < at(7,15):
+                  wait(at(7,0))
+                  try:
+                      ok = deliver('morning')
+                  except Exception as exc:
+                      print('Delivery unconfirmed',type(exc).__name__)
+                      ok = False
+              wait(at(7,15))
+              if get_time() >= at(7,30) or not deliver('retry'):
+                  raise RuntimeError('Check failed or unconfirmed deliveries')
+              if not ok and os.environ['MODE'] == 'live':
+                  print('::warning::Review initial delivery and retry counts')
+              return 'complete'
+          if os.environ['MODE']=='check':
+              for h,m,expected in [(4,14,[]),(5,0,['06:30','07:00','07:15']),(6,38,['06:38','07:00','07:15']),(7,18,[]),(9,10,[])]:
+                  t = [clock().replace(hour=h,minute=m,second=0)]
+                  events = []
+                  def fake_wait(target): t[0]=max(t[0],target)
+                  def record(action):
+                      events.append(t[0].strftime('%H:%M'))
+                      return action!='morning'
+                  run(t[0],fake_wait,record,record,lambda:t[0])
+                  assert events == expected,(events,expected)
+              assert not any(os.environ.get(k) is None for k in ('FIRST_THAILAND_USER','FIRST_THAILAND_PASSWORD','BUSINESS_REPORT_SYNC_SECRET'))
+              print('Clock and retry checks passed')
+          else:
+              print(run(clock(),until,sync,send,clock))
+
   check:
     if: inputs.phase == 'check'
     runs-on: ubuntu-latest
