@@ -1,11 +1,14 @@
 name: Daily Business Report Sync
 
 on:
-  schedule:
-    # 06:30 Asia/Bangkok (23:30 UTC on the previous day)
-    - cron: '30 23 * * *'
   workflow_dispatch:
     inputs:
+      phase:
+        description: Scheduled phase or configuration check
+        required: true
+        type: choice
+        options: [sync, morning, retry, check]
+        default: sync
       month:
         description: Optional report month (YYYY-MM)
         required: false
@@ -24,7 +27,38 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  check:
+    if: inputs.phase == 'check'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check configuration without contacting external services
+        env:
+          SYNC_KEY: ${{ secrets.BUSINESS_REPORT_SYNC_SECRET }}
+          REPORT_USER: ${{ secrets.FIRST_THAILAND_USER }}
+          REPORT_PASSWORD: ${{ secrets.FIRST_THAILAND_PASSWORD }}
+        run: test -n "$SYNC_KEY" && test -n "$REPORT_USER" && test -n "$REPORT_PASSWORD"
+
+  notify:
+    if: (inputs.phase == 'morning' || inputs.phase == 'retry') && !inputs.dry_run
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Run scheduled delivery
+        env:
+          PHASE: ${{ inputs.phase }}
+          SYNC_KEY: ${{ secrets.BUSINESS_REPORT_SYNC_SECRET }}
+        run: |
+          set -eu
+          test -n "$SYNC_KEY"
+          response=$(curl --fail --silent --show-error --max-time 80 \
+            --header "Authorization: Bearer $SYNC_KEY" \
+            --header "Content-Type: application/json" \
+            --data "{\"type\":\"report\",\"phase\":\"$PHASE\"}" \
+            https://downline-analyzer.vercel.app/api/admin/telegram-broadcast)
+          printf '%s' "$response" | python -c 'import sys,json; r=json.load(sys.stdin); print({k:r.get(k) for k in ("sent","failed","uncertain","total")}); sys.exit(0 if r.get("ok") is True else 1)'
+
   sync:
+    if: inputs.phase == 'sync'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -53,21 +87,6 @@ jobs:
           if [ -n "$INPUT_MONTH" ]; then args+=(--month "$INPUT_MONTH"); fi
           if [ "$INPUT_DRY_RUN" = "true" ]; then args+=(--dry-run); fi
           python scripts/sync_business_report.py "${args[@]}"
-
-      - name: Broadcast updated Daily Action
-        if: ${{ inputs.dry_run != true }}
-        env:
-          BUSINESS_REPORT_SYNC_SECRET: ${{ secrets.BUSINESS_REPORT_SYNC_SECRET }}
-        run: |
-          response=$(curl --fail-with-body --show-error --silent --location \
-            --request POST \
-            --header "Authorization: Bearer $BUSINESS_REPORT_SYNC_SECRET" \
-            --header "Content-Type: application/json" \
-            --data '{"type":"report"}' \
-            https://downline-analyzer.vercel.app/api/admin/telegram-broadcast)
-          echo "$response"
-          BROADCAST_RESPONSE="$response" python -c \
-            'import json, os; payload=json.loads(os.environ["BROADCAST_RESPONSE"]); assert payload.get("ok") is True, payload'
 
       - name: Archive source report
         if: always()
