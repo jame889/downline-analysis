@@ -15,7 +15,7 @@ on:
         description: Scheduled phase or configuration check
         required: true
         type: choice
-        options: [sync, morning, retry, check]
+        options: [sync, morning, retry, check, refresh]
         default: sync
       month:
         description: Optional report month (YYYY-MM)
@@ -36,7 +36,7 @@ concurrency:
 
 jobs:
   cloud:
-    if: github.event_name == 'schedule' || inputs.phase == 'check'
+    if: github.event_name == 'schedule' || inputs.phase == 'check' || (inputs.phase == 'refresh' && !inputs.dry_run)
     runs-on: ubuntu-latest
     timeout-minutes: 205
     steps:
@@ -53,7 +53,7 @@ jobs:
       - name: Run Bangkok morning schedule
         shell: python
         env:
-          MODE: ${{ github.event_name == 'schedule' && 'live' || 'check' }}
+          MODE: ${{ github.event_name == 'schedule' && 'live' || inputs.phase }}
           FIRST_THAILAND_USER: ${{ secrets.FIRST_THAILAND_USER }}
           FIRST_THAILAND_PASSWORD: ${{ secrets.FIRST_THAILAND_PASSWORD }}
           BUSINESS_REPORT_SYNC_SECRET: ${{ secrets.BUSINESS_REPORT_SYNC_SECRET }}
@@ -105,8 +105,12 @@ jobs:
           def run(now, wait, refresh, deliver, get_time):
               def at(h,m):
                   return now.replace(hour=h,minute=m,second=0,microsecond=0)
-              if not at(4,15) <= now < at(7,6):
+              if now < at(4,15):
                   return 'outside'
+              # Delayed starts still refresh access, without replaying morning messages.
+              if now >= at(7,6):
+                  refresh(at(6,30))
+                  return 'sync-only'
               wait(at(6,30))
               refresh(at(6,30))
               ok = True
@@ -124,7 +128,7 @@ jobs:
                   print('::warning::Review initial delivery and retry counts')
               return 'complete'
           if os.environ['MODE']=='check':
-              for h,m,expected in [(4,14,[]),(5,0,['06:30','07:00','07:15']),(6,38,['06:38','07:00','07:15']),(7,18,[]),(9,10,[])]:
+              for h,m,expected in [(4,14,[]),(5,0,['06:30','07:00','07:15']),(6,38,['06:38','07:00','07:15']),(7,6,['07:06']),(7,18,['07:18']),(8,50,['08:50']),(23,15,['23:15'])]:
                   t = [clock().replace(hour=h,minute=m,second=0)]
                   events = []
                   def fake_wait(target): t[0]=max(t[0],target)
@@ -135,6 +139,9 @@ jobs:
                   assert events == expected,(events,expected)
               assert not any(os.environ.get(k) is None for k in ('FIRST_THAILAND_USER','FIRST_THAILAND_PASSWORD','BUSINESS_REPORT_SYNC_SECRET'))
               print('Clock and retry checks passed')
+          elif os.environ['MODE']=='refresh':
+              sync(clock().replace(hour=0,minute=0,second=0,microsecond=0))
+              print('sync-only')
           else:
               print(run(clock(),until,sync,send,clock))
 
