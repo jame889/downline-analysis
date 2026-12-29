@@ -122,7 +122,11 @@ jobs:
               if now < at(4,15):
                   return 'outside'
               wait(at(6,30))
-              refresh(at(6,30))
+              # Delivery requires a snapshot no older than 3h; keep a 15-minute buffer.
+              target = at(6,30)
+              if get_time() < at(12,0):
+                  target = max(target, get_time() - dt.timedelta(hours=2, minutes=45))
+              refresh(target)
               # A delayed runner may still deliver the same logical daily report.
               # Server checks exact date and canonical morning ledger, not a new broadcast version.
               if get_time() >= at(12,0):
@@ -153,6 +157,10 @@ jobs:
                       return action!='morning'
                   run(t[0],fake_wait,record,record,lambda:t[0])
                   assert events == expected,(events,expected)
+              stamp = clock().replace(hour=10,minute=0,second=0,microsecond=0)
+              targets = []
+              result = run(stamp, lambda _:None, lambda target:targets.append(target), lambda _:True, lambda:stamp)
+              assert result=='catchup' and targets[0].strftime('%H:%M')=='07:15'
               assert not any(os.environ.get(k) is None for k in ('FIRST_THAILAND_USER','FIRST_THAILAND_PASSWORD','BUSINESS_REPORT_SYNC_SECRET'))
               print('Clock and retry checks passed')
           elif os.environ['MODE']=='refresh':
