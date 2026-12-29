@@ -15,8 +15,12 @@ on:
         description: Scheduled phase or configuration check
         required: true
         type: choice
-        options: [sync, morning, retry, check, refresh]
+        options: [sync, morning, retry, catchup, check, refresh]
         default: sync
+      report_day:
+        description: Explicit Bangkok date YYYY-MM-DD for catchup only
+        required: false
+        type: string
       month:
         description: Optional report month (YYYY-MM)
         required: false
@@ -99,36 +103,48 @@ jobs:
               if not fresh(target):
                   raise RuntimeError('Sync not confirmed')
           def send(phase):
-              result = api('telegram-broadcast',{'type':'report','phase':phase})
-              print(phase, {k:result.get(k) for k in ('sent','failed','uncertain','total')})
-              return result.get('ok') is True
+              ok = True
+              for batch in range(4):
+                  try:
+                      payload = {'type':'report','phase':phase,'batch':batch,'batches':4}
+                      if phase == 'catchup':
+                          payload['reportDay'] = clock().date().isoformat()
+                      result = api('telegram-broadcast', payload)
+                      print(phase, 'batch', batch, {k:result.get(k) for k in ('sent','skipped','failed','uncertain','total')})
+                      ok = result.get('ok') is True and ok
+                  except Exception as exc:
+                      print(phase, 'batch', batch, 'delivery unconfirmed', type(exc).__name__)
+                      ok = False
+              return ok
           def run(now, wait, refresh, deliver, get_time):
               def at(h,m):
                   return now.replace(hour=h,minute=m,second=0,microsecond=0)
               if now < at(4,15):
                   return 'outside'
-              # Delayed starts still refresh access, without replaying morning messages.
-              if now >= at(7,6):
-                  refresh(at(6,30))
-                  return 'sync-only'
               wait(at(6,30))
               refresh(at(6,30))
-              ok = True
+              # A delayed runner may still deliver the same logical daily report.
+              # Server checks exact date and canonical morning ledger, not a new broadcast version.
+              if get_time() >= at(12,0):
+                  return 'sync-only'
               if get_time() < at(7,15):
                   wait(at(7,0))
                   try:
-                      ok = deliver('morning')
+                      deliver('morning')
                   except Exception as exc:
                       print('Delivery unconfirmed',type(exc).__name__)
-                      ok = False
-              wait(at(7,15))
-              if get_time() >= at(7,30) or not deliver('retry'):
-                  raise RuntimeError('Check failed or unconfirmed deliveries')
-              if not ok and os.environ['MODE'] == 'live':
-                  print('::warning::Review initial delivery and retry counts')
-              return 'complete'
+                  wait(at(7,15))
+              if get_time() < at(7,30):
+                  if not deliver('retry'):
+                      raise RuntimeError('Check failed or unconfirmed deliveries')
+                  return 'complete'
+              if get_time() < at(12,0):
+                  if not deliver('catchup'):
+                      raise RuntimeError('Catchup incomplete or uncertain; review receipts')
+                  return 'catchup'
+              return 'sync-only'
           if os.environ['MODE']=='check':
-              for h,m,expected in [(4,14,[]),(5,0,['06:30','07:00','07:15']),(6,38,['06:38','07:00','07:15']),(7,6,['07:06']),(7,18,['07:18']),(8,50,['08:50']),(23,15,['23:15'])]:
+              for h,m,expected in [(4,14,[]),(5,0,['06:30','07:00','07:15']),(6,38,['06:38','07:00','07:15']),(7,6,['07:06','07:06','07:15']),(7,18,['07:18','07:18']),(7,30,['07:30','07:30']),(8,50,['08:50','08:50']),(11,59,['11:59','11:59']),(12,0,['12:00']),(23,15,['23:15'])]:
                   t = [clock().replace(hour=h,minute=m,second=0)]
                   events = []
                   def fake_wait(target): t[0]=max(t[0],target)
@@ -157,23 +173,35 @@ jobs:
         run: test -n "$SYNC_KEY" && test -n "$REPORT_USER" && test -n "$REPORT_PASSWORD"
 
   notify:
-    if: (inputs.phase == 'morning' || inputs.phase == 'retry') && !inputs.dry_run
+    if: (inputs.phase == 'morning' || inputs.phase == 'retry' || inputs.phase == 'catchup') && !inputs.dry_run
     runs-on: ubuntu-latest
-    timeout-minutes: 3
+    timeout-minutes: 8
     steps:
       - name: Run scheduled delivery
         env:
           PHASE: ${{ inputs.phase }}
+          REPORT_DAY: ${{ inputs.report_day }}
           SYNC_KEY: ${{ secrets.BUSINESS_REPORT_SYNC_SECRET }}
         run: |
           set -eu
           test -n "$SYNC_KEY"
-          response=$(curl --fail --silent --show-error --max-time 80 \
-            --header "Authorization: Bearer $SYNC_KEY" \
-            --header "Content-Type: application/json" \
-            --data "{\"type\":\"report\",\"phase\":\"$PHASE\"}" \
-            https://downline-analyzer.vercel.app/api/admin/telegram-broadcast)
-          printf '%s' "$response" | python -c 'import sys,json; r=json.load(sys.stdin); print({k:r.get(k) for k in ("sent","failed","uncertain","total")}); sys.exit(0 if r.get("ok") is True else 1)'
+          if [ "$PHASE" = "catchup" ]; then
+            test "$REPORT_DAY" = "$(TZ=Asia/Bangkok date +%F)"
+          fi
+          failed=0
+          for batch in 0 1 2 3; do
+            payload=$(python -c 'import json,os,sys; p={"type":"report","phase":os.environ["PHASE"],"batch":int(sys.argv[1]),"batches":4}; p.update({"reportDay":os.environ["REPORT_DAY"]} if p["phase"]=="catchup" else {}); print(json.dumps(p))' "$batch")
+            if response=$(curl --fail --silent --show-error --max-time 80 \
+              --header "Authorization: Bearer $SYNC_KEY" \
+              --header "Content-Type: application/json" \
+              --data "$payload" \
+              https://downline-analyzer.vercel.app/api/admin/telegram-broadcast); then
+              printf '%s' "$response" | python -c 'import sys,json; r=json.load(sys.stdin); print({k:r.get(k) for k in ("sent","skipped","failed","uncertain","total")}); sys.exit(0 if r.get("ok") is True else 1)' || failed=1
+            else
+              failed=1
+            fi
+          done
+          exit "$failed"
 
   sync:
     if: inputs.phase == 'sync'
