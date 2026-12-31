@@ -9,13 +9,15 @@ on:
     - cron: '53 22 * * *'
     - cron: '13 23 * * *'
     - cron: '43 23 * * *'
+    # 20:43 Bangkok: wake before 21:00 only on candidate final days.
+    - cron: '43 13 28-31 * *'
   workflow_dispatch:
     inputs:
       phase:
         description: Scheduled phase or configuration check
         required: true
         type: choice
-        options: [sync, morning, retry, catchup, check, refresh]
+        options: [sync, morning, retry, catchup, check, refresh, month-end]
         default: sync
       report_day:
         description: Explicit Bangkok date YYYY-MM-DD for catchup only
@@ -40,7 +42,7 @@ concurrency:
 
 jobs:
   cloud:
-    if: github.event_name == 'schedule' || inputs.phase == 'check' || (inputs.phase == 'refresh' && !inputs.dry_run)
+    if: github.event_name == 'schedule' || inputs.phase == 'check' || ((inputs.phase == 'refresh' || inputs.phase == 'month-end') && !inputs.dry_run)
     runs-on: ubuntu-latest
     timeout-minutes: 205
     steps:
@@ -54,10 +56,10 @@ jobs:
         run: |
           python -m pip install --quiet openpyxl requests
           python -m unittest discover -s scripts -p 'test_business_report_columns.py'
-      - name: Run Bangkok morning schedule
+      - name: Run Bangkok report schedule
         shell: python
         env:
-          MODE: ${{ github.event_name == 'schedule' && 'live' || inputs.phase }}
+          MODE: ${{ github.event_name == 'schedule' && (github.event.schedule == '43 13 28-31 * *' && 'month-end' || 'live') || inputs.phase }}
           FIRST_THAILAND_USER: ${{ secrets.FIRST_THAILAND_USER }}
           FIRST_THAILAND_PASSWORD: ${{ secrets.FIRST_THAILAND_PASSWORD }}
           BUSINESS_REPORT_SYNC_SECRET: ${{ secrets.BUSINESS_REPORT_SYNC_SECRET }}
@@ -107,7 +109,7 @@ jobs:
               for batch in range(4):
                   try:
                       payload = {'type':'report','phase':phase,'batch':batch,'batches':4}
-                      if phase == 'catchup':
+                      if phase in ('catchup','month-end'):
                           payload['reportDay'] = clock().date().isoformat()
                       result = api('telegram-broadcast', payload)
                       print(phase, 'batch', batch, {k:result.get(k) for k in ('sent','skipped','failed','uncertain','total')})
@@ -147,6 +149,25 @@ jobs:
                       raise RuntimeError('Catchup incomplete or uncertain; review receipts')
                   return 'catchup'
               return 'sync-only'
+          def run_month_end(now, wait, refresh, deliver, get_time):
+              # Bangkok date, not UTC. Dates 28–31 are candidates only.
+              if (now.date()+dt.timedelta(days=1)).day != 1:
+                  return 'not-month-end'
+              start = now.replace(hour=21,minute=0,second=0,microsecond=0)
+              end = start + dt.timedelta(hours=1)
+              if now < start-dt.timedelta(hours=1) or now >= end:
+                  raise RuntimeError('Outside month-end run window')
+              wait(start)
+              refresh(start)
+              if get_time() >= end:
+                  raise RuntimeError('Fresh sync completed after delivery window')
+              if deliver('month-end'):
+                  return 'month-end-complete'
+              # Retry only unsent/explicitly failed receipts, server owns dedup.
+              wait(start + dt.timedelta(minutes=20))
+              if get_time() >= end or not deliver('month-end'):
+                  raise RuntimeError('Month-end delivery incomplete or unconfirmed')
+              return 'month-end-recovered'
           if os.environ['MODE']=='check':
               for h,m,expected in [(4,14,[]),(5,0,['06:30','07:00','07:15']),(6,38,['06:38','07:00','07:15']),(7,6,['07:06','07:06','07:15']),(7,18,['07:18','07:18']),(7,30,['07:30','07:30']),(8,50,['08:50','08:50']),(11,59,['11:59','11:59']),(12,0,['12:00']),(23,15,['23:15'])]:
                   t = [clock().replace(hour=h,minute=m,second=0)]
@@ -162,10 +183,20 @@ jobs:
               result = run(stamp, lambda _:None, lambda target:targets.append(target), lambda _:True, lambda:stamp)
               assert result=='catchup' and targets[0].strftime('%H:%M')=='07:15'
               assert not any(os.environ.get(k) is None for k in ('FIRST_THAILAND_USER','FIRST_THAILAND_PASSWORD','BUSINESS_REPORT_SYNC_SECRET'))
-              print('Clock and retry checks passed')
+              for y,mo,d,expected in [(2026,12,31,True),(2027,2,28,True),(2028,2,29,True),(2028,2,28,False),(2027,4,29,False),(2027,4,30,True)]:
+                  t=[dt.datetime(y,mo,d,20,43,tzinfo=tz)]
+                  events=[]
+                  def fake_wait(target): t[0]=max(t[0],target)
+                  def record(action): events.append((action,t[0].strftime('%H:%M'))); return True
+                  outcome=run_month_end(t[0],fake_wait,record,record,lambda:t[0])
+                  assert (outcome=='month-end-complete') == expected
+                  assert (len(events)==2 and all(e[1]=='21:00' for e in events)) if expected else not events
+              print('Clock, month-end and retry checks passed')
           elif os.environ['MODE']=='refresh':
               sync(clock().replace(hour=0,minute=0,second=0,microsecond=0))
               print('sync-only')
+          elif os.environ['MODE']=='month-end':
+              print(run_month_end(clock(),until,sync,send,clock))
           else:
               print(run(clock(),until,sync,send,clock))
 
